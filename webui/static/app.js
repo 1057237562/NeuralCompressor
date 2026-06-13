@@ -76,6 +76,14 @@ const App = {
       downloadCompressed: document.getElementById('downloadCompressed'),
       downloadDecompressed: document.getElementById('downloadDecompressed'),
 
+      // Decompress latent
+      latentInput: document.getElementById('latentInput'),
+      latentBrowseBtn: document.getElementById('latentBrowseBtn'),
+      latentFileName: document.getElementById('latentFileName'),
+      decompressBtn: document.getElementById('decompressBtn'),
+      decompressLatestBtn: document.getElementById('decompressLatestBtn'),
+      decompressStatus: document.getElementById('decompressStatus'),
+
       // Toast
       toastContainer: document.getElementById('toastContainer'),
 
@@ -104,8 +112,14 @@ const App = {
     els.resetBtn.addEventListener('click', () => this.resetAll());
 
     // Download buttons
-    els.downloadCompressed.addEventListener('click', () => this.downloadCompressed());
-    els.downloadDecompressed.addEventListener('click', () => this.downloadDecompressed());
+  els.downloadCompressed.addEventListener('click', () => this.downloadCompressed());
+  els.downloadDecompressed.addEventListener('click', () => this.downloadDecompressed());
+
+  // Decompress latent .pt file
+  els.latentBrowseBtn.addEventListener('click', () => els.latentInput.click());
+  els.latentInput.addEventListener('change', (e) => this.handleLatentSelect(e));
+  els.decompressLatestBtn.addEventListener('click', () => this.useLatestJob());
+  els.decompressBtn.addEventListener('click', () => this.decompressLatent());
 
     // Global paste support
     document.addEventListener('paste', (e) => this.handlePaste(e));
@@ -164,8 +178,8 @@ const App = {
     this.state.currentFile = null;
     this.state.objectURL = null;
 
-    this.els.fileInfo.classList.remove('visible');
-    this.els.videoPreview.classList.remove('visible');
+    this.els.fileInfo.classList.add('hidden');
+    this.els.videoPreview.classList.add('hidden');
     this.els.compressBtn.disabled = true;
     this.els.fileInput.value = '';
     this.els.dropZone.classList.remove('has-file');
@@ -176,13 +190,6 @@ const App = {
     // Validate file type
     if (!this.isValidFile(file)) {
       this.showToast('Invalid file type. Please upload a video file (.mp4, .avi, .mov, .mkv, .webm).', 'error');
-      return;
-    }
-
-    // Validate file size
-    if (file.size > this.MAX_FILE_SIZE) {
-      const maxSizeMB = Math.round(this.MAX_FILE_SIZE / (1024 * 1024));
-      this.showToast(`File too large. Maximum size is ${maxSizeMB} MB.`, 'error');
       return;
     }
 
@@ -218,7 +225,7 @@ const App = {
   showFileInfo(file) {
     this.els.fileName.textContent = file.name;
     this.els.fileSize.textContent = this.formatSize(file.size);
-    this.els.fileInfo.classList.add('visible');
+    this.els.fileInfo.classList.remove('hidden');
   },
 
   showPreview(file) {
@@ -228,7 +235,7 @@ const App = {
     this.els.videoSource.src = url;
     this.els.originalVideo.src = url;
     this.els.videoPlayer.load();
-    this.els.videoPreview.classList.add('visible');
+    this.els.videoPreview.classList.remove('hidden');
   },
 
   /* ── Compression ── */
@@ -237,6 +244,7 @@ const App = {
 
     this.state.isProcessing = true;
     this.els.compressBtn.disabled = true;
+    this.hideResults();
 
     // Show progress
     this.showProgress('Uploading video...', '0%');
@@ -246,6 +254,7 @@ const App = {
     formData.append('file', this.state.currentFile);
 
     try {
+      // Step 1: Upload + start background compression
       const response = await fetch(`${API_BASE}/api/compress`, {
         method: 'POST',
         body: formData,
@@ -253,40 +262,77 @@ const App = {
 
       if (!response.ok) {
         let errorMessage = `Server error (${response.status})`;
-        try {
-          const errorData = await response.json();
-          if (errorData.detail) {
-            errorMessage = errorData.detail;
-          }
-        } catch (e) {
-          // Use default error message
-        }
+        try { const err = await response.json(); if (err.detail) errorMessage = err.detail; } catch (e) {}
         throw new Error(errorMessage);
       }
 
-      this.updateProgress('Processing complete', '100%');
-      this.els.progressFill.style.width = '100%';
+      const { job_id } = await response.json();
+      this.state.jobId = job_id;
 
-      const result = await response.json();
-      this.state.jobResult = result;
-      this.state.jobId = result.job_id || null;
+      // Step 2: Stream progress via SSE
+      const eventSource = new EventSource(`${API_BASE}/api/compress/${job_id}/progress`);
 
-      // Brief delay to show 100% completion
-      await this.sleep(400);
+      eventSource.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.status === 'error') {
+          this.hideProgress();
+          this.els.compressBtn.disabled = false;
+          this.state.isProcessing = false;
+          this.showToast(data.text || 'Compression failed', 'error');
+          eventSource.close();
+          return;
+        }
+        this.updateProgress(data.text || 'Processing...', `${data.progress}%`);
+        this.els.progressFill.style.width = `${data.progress}%`;
 
-      this.showResults(result);
+        if (data.status === 'completed') {
+          eventSource.close();
+          this.fetchJobResult(job_id);
+        }
+      };
+
+      eventSource.onerror = () => {
+        eventSource.close();
+        this.hideProgress();
+        this.els.compressBtn.disabled = false;
+        this.state.isProcessing = false;
+        this.showToast('Connection lost during compression', 'error');
+      };
+
     } catch (error) {
       this.hideProgress();
       this.els.compressBtn.disabled = false;
       this.state.isProcessing = false;
-      this.showToast(error.message || 'Compression failed. Please try again.', 'error');
+      this.showToast(error.message || 'Compression failed.', 'error');
+    }
+  },
+
+  async fetchJobResult(jobId) {
+    try {
+      const resp = await fetch(`${API_BASE}/api/jobs`);
+      if (!resp.ok) throw new Error('Failed to fetch results');
+      const allJobs = await resp.json();
+      const job = allJobs.find(j => j.job_id === jobId);
+      if (job && job.status === 'completed') {
+        this.state.jobResult = job;
+        this.state.jobId = job.job_id;
+        await this.sleep(400);
+        this.showResults(job);
+      } else {
+        throw new Error('Job result not found');
+      }
+    } catch (err) {
+      this.hideProgress();
+      this.els.compressBtn.disabled = false;
+      this.state.isProcessing = false;
+      this.showToast(err.message, 'error');
     }
   },
 
   showProgress(label, status) {
     this.els.progressLabel.textContent = label;
     this.els.progressStatus.textContent = status;
-    this.els.progressSection.classList.add('visible');
+    this.els.progressSection.classList.remove('hidden');
   },
 
   updateProgress(label, status) {
@@ -295,7 +341,11 @@ const App = {
   },
 
   hideProgress() {
-    this.els.progressSection.classList.remove('visible');
+    this.els.progressSection.classList.add('hidden');
+  },
+
+  hideResults() {
+    this.els.resultsSection.classList.add('hidden');
   },
 
   /* ── Results Display ── */
@@ -357,9 +407,8 @@ const App = {
       this.els.downloadDecompressed.dataset.url = `${API_BASE}${data.decompressed_url}`;
     }
 
-    // Show results with animation
-    this.els.uploadSection.classList.add('hidden');
-    this.els.resultsSection.classList.add('visible');
+    // Show results
+    this.els.resultsSection.classList.remove('hidden');
 
     // Scroll to results
     this.els.resultsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -401,7 +450,7 @@ const App = {
     this.state.isProcessing = false;
 
     // Hide results
-    this.els.resultsSection.classList.remove('visible');
+    this.els.resultsSection.classList.add('hidden');
 
     // Clear decompressed video
     this.els.decompressedSource.removeAttribute('src');
@@ -480,6 +529,64 @@ const App = {
     const i = Math.floor(Math.log(bytes) / Math.log(1024));
     const size = (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 2 : 0);
     return `${size} ${units[i]}`;
+  },
+
+  /* ── Decompress Latent ── */
+  handleLatentSelect(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.pt')) {
+      this.showToast('Only .pt latent files are accepted.', 'error');
+      return;
+    }
+    this.state.latentFile = file;
+    this.els.latentFileName.textContent = `${file.name} (${this.formatSize(file.size)})`;
+    this.els.decompressBtn.disabled = false;
+  },
+
+  useLatestJob() {
+    this.state.latentFile = null;
+    this.els.latentFileName.textContent = '(latest compression job)';
+    this.els.decompressBtn.disabled = false;
+  },
+
+  async decompressLatent() {
+    const useFile = this.state.latentFile;
+
+    this.els.decompressBtn.disabled = true;
+    this.els.decompressStatus.textContent = 'Decompressing...';
+
+    let resp;
+    try {
+      if (useFile) {
+        const form = new FormData();
+        form.append('file', useFile);
+        resp = await fetch(`${API_BASE}/api/decompress`, { method: 'POST', body: form });
+      } else {
+        resp = await fetch(`${API_BASE}/api/decompress`, { method: 'POST' });
+      }
+
+      if (!resp.ok) {
+        const err = await resp.json();
+        throw new Error(err.detail || 'Decompression failed');
+      }
+      const data = await resp.json();
+
+      this.els.decompressStatus.textContent = `Done in ${data.processing_time}s`;
+      this.showToast('Decompression complete!', 'success');
+
+      this.els.decompressedSource.src = `${API_BASE}${data.decompressed_url}`;
+      this.els.decompressedVideo.load();
+      this.els.resultsSection.classList.remove('hidden');
+      this.els.downloadDecompressed.dataset.url = `${API_BASE}${data.decompressed_url}`;
+      this.els.downloadDecompressed.disabled = false;
+
+    } catch (err) {
+      this.showToast(err.message, 'error');
+      this.els.decompressStatus.textContent = 'Failed';
+    } finally {
+      this.els.decompressBtn.disabled = false;
+    }
   },
 
   escapeHtml(str) {

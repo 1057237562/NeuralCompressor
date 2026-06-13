@@ -347,7 +347,7 @@ a:hover {
   animation: fadeSlideUp 0.3s ease forwards;
 }
 
-.file-info.visible {
+.file-info:not(.hidden) {
   display: flex;
 }
 
@@ -417,7 +417,7 @@ a:hover {
   animation: fadeSlideUp 0.4s ease forwards;
 }
 
-.video-preview.visible {
+.video-preview:not(.hidden) {
   display: block;
 }
 
@@ -542,7 +542,7 @@ a:hover {
   animation: fadeSlideUp 0.3s ease forwards;
 }
 
-.progress-section.visible {
+.progress-section:not(.hidden) {
   display: block;
 }
 
@@ -601,7 +601,7 @@ a:hover {
   animation: fadeSlideUp 0.6s ease forwards;
 }
 
-.results-section.visible {
+.results-section:not(.hidden) {
   display: block;
 }
 
@@ -904,8 +904,9 @@ a:hover {
 }
 
 /* ── Hidden / Transitions ── */
+/* ── Visibility ── */
 .hidden {
-  display: none !important;
+  display: none;
 }
 
 /* ── Animations ── */

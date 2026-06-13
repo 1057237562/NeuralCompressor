@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Neural Video Compressor</title>
   <meta name="description" content="AI-powered video compression using deep neural networks. Upload, compress, and download with state-of-the-art quality.">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 
@@ -38,7 +38,7 @@
       </div>
 
       <!-- File Info -->
-      <div id="fileInfo" class="file-info">
+      <div id="fileInfo" class="file-info hidden">
         <div class="file-info-icon">
           <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
@@ -52,7 +52,7 @@
       </div>
 
       <!-- Video Preview -->
-      <div id="videoPreview" class="video-preview">
+      <div id="videoPreview" class="video-preview hidden">
         <video id="videoPlayer" controls preload="metadata" playsinline>
           <source id="videoSource" src="">
         </video>
@@ -63,12 +63,29 @@
         <button id="compressBtn" class="btn btn-primary" disabled>
           &#9889; Compress Video
         </button>
+        <button id="resetBtn" class="btn btn-ghost">
+          &#8634; Reset
+        </button>
       </div>
+    </section>
 
+    <!-- ═══ Decompress Section (upload .pt latent) ═══ -->
+    <section class="upload-section" style="margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--color-border);">
+      <h3 style="font-size: 0.85rem; color: var(--color-text-secondary); margin-bottom: 12px;">
+        Or decompress a latent file (.pt)
+      </h3>
+      <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+        <input id="latentInput" type="file" accept=".pt" style="display: none;">
+        <button id="latentBrowseBtn" class="btn btn-ghost" style="font-size: 0.8rem;">Browse .pt</button>
+        <button id="decompressLatestBtn" class="btn btn-ghost" style="font-size: 0.8rem;">Use latest job</button>
+        <span id="latentFileName" style="color: var(--color-text-muted); font-size: 0.8rem;"></span>
+        <button id="decompressBtn" class="btn btn-success" disabled style="font-size: 0.8rem;">Decompress</button>
+      </div>
+      <div id="decompressStatus" style="margin-top: 8px; font-size: 0.8rem; color: var(--color-text-muted);"></div>
     </section>
 
     <!-- ═══ Progress Section ═══ -->
-    <section id="progressSection" class="progress-section">
+    <section id="progressSection" class="progress-section hidden">
       <div class="progress-card">
         <div class="progress-spinner"></div>
         <p id="progressLabel" class="progress-label">Processing...</p>
@@ -80,7 +97,7 @@
     </section>
 
     <!-- ═══ Results Section ═══ -->
-    <section id="resultsSection" class="results-section">
+    <section id="resultsSection" class="results-section hidden">
 
       <div class="results-header">
         <h2 class="results-title">Compression Complete</h2>
@@ -163,7 +180,7 @@
   <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
   <!-- ═══ Scripts ═══ -->
-  <script src="app.js"></script>
+  <script src="/static/app.js"></script>
 
 </body>
 </html>

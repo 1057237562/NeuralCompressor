@@ -8,6 +8,9 @@ from __future__ import annotations
 import os
 import sys
 import time
+import threading
+import asyncio
+import json
 import uuid
 import warnings
 from pathlib import Path
@@ -17,7 +20,7 @@ import numpy as np
 import torch
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import aiofiles
@@ -37,7 +40,6 @@ WEBUI_DIR = Path(__file__).resolve().parent
 STATIC_DIR = WEBUI_DIR / "static"
 OUTPUT_DIR = ROOT_DIR / cfg.webui.output_dir
 UPLOAD_DIR = OUTPUT_DIR / "uploads"
-MAX_UPLOAD_BYTES = cfg.webui.max_upload_mb * 1024 * 1024
 
 # ── Job storage ──
 jobs: dict[str, dict] = {}
@@ -60,9 +62,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Serve static frontend — mounted after API routes so /api/... takes precedence
+# Serve static assets (CSS, JS) at /static/
 if STATIC_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# SPA entry point — serve index.html at /
+@app.get("/")
+async def serve_index():
+    index = STATIC_DIR / "index.html"
+    if index.is_file():
+        return FileResponse(str(index))
+    raise HTTPException(status_code=404, detail="Not found")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -84,7 +95,10 @@ def get_model() -> VideoCompressor:
 
     _model = VideoCompressor()
     if checkpoint_path.is_file():
-        state_dict = torch.load(checkpoint_path, map_location=device)
+        state_dict = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        # Our checkpoints save the full training state; extract just model weights
+        if isinstance(state_dict, dict) and "model_state_dict" in state_dict:
+            state_dict = state_dict["model_state_dict"]
         _model.load_state_dict(state_dict)
         print(f"[server] Loaded checkpoint from {checkpoint_path}")
     else:
@@ -98,16 +112,12 @@ def get_model() -> VideoCompressor:
 
 def _preprocess_video(
     video_path: str,
-    target_frames: int,
     frame_size: int,
-) -> torch.Tensor:
-    """Read a video file and convert it to a normalized tensor.
+) -> tuple[torch.Tensor, int]:
+    """Read all frames from a video, pad T to a multiple of 16.
 
-    Returns a tensor of shape ``(1, 3, T, H, W)`` with values in
-    ``[-1, 1]``, where ``T = min(num_frames, target_frames)``.
-    If the video has fewer frames than *target_frames*, the tensor
-    is left-padded with zeros so that the temporal dimension always
-    equals *target_frames*.
+    Returns ``(tensor, original_count)`` where *tensor* has shape
+    ``(1, 3, T_padded, H, W)`` with T_padded a multiple of 16.
     """
     cap = cv2.VideoCapture(video_path)
     frames: list[np.ndarray] = []
@@ -115,35 +125,34 @@ def _preprocess_video(
         ret, frame = cap.read()
         if not ret:
             break
-        # BGR → RGB  ·  resize  ·  normalize to [-1, 1]
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         frame = cv2.resize(frame, (frame_size, frame_size))
         frame = frame.astype(np.float32) / 127.5 - 1.0
         frames.append(frame)
-        if len(frames) >= target_frames:
-            break
     cap.release()
 
     if not frames:
         raise ValueError("No frames could be read from the video")
 
-    # Stack into (T, H, W, C) then permute to (C, T, H, W)
+    original_count = len(frames)
+
+    # Pad T to a multiple of clip_frames (16)
+    clip = cfg.model.clip_frames
+    remainder = original_count % clip
+    if remainder != 0:
+        pad_count = clip - remainder
+        pad = np.zeros((pad_count, frame_size, frame_size, 3), dtype=np.float32)
+        frames.extend(pad)
+
     tensor = torch.from_numpy(np.stack(frames)).permute(3, 0, 1, 2)  # (C, T, H, W)
-
-    # Pad temporal dimension if shorter than target_frames
-    if tensor.size(1) < target_frames:
-        pad_len = target_frames - tensor.size(1)
-        pad = torch.zeros(3, pad_len, frame_size, frame_size, dtype=tensor.dtype)
-        tensor = torch.cat([pad, tensor], dim=1)  # left-pad so content is at the end
-
-    return tensor.unsqueeze(0)  # (1, C, T, H, W)
+    return tensor.unsqueeze(0), original_count  # (1, C, T, H, W)
 
 
 def _postprocess_video(tensor: torch.Tensor, output_path: str, fps: int = 30):
-    """Convert a model-output tensor ``(1, C, T, H, W)`` to a video file.
+    """Convert a model-output tensor ``(1, C, T, H, W)`` to an H.264 MP4.
 
-    Values are assumed to be in ``[-1, 1]`` and are clipped to
-    ``[0, 255]`` after denormalisation.
+    Uses ffmpeg via subprocess for proper H.264 encoding (browser-playable).
+    Falls back to OpenCV mp4v if ffmpeg is unavailable.
     """
     tensor = tensor.squeeze(0).permute(1, 2, 3, 0)  # (T, H, W, C)
     frames_np = (
@@ -151,12 +160,67 @@ def _postprocess_video(tensor: torch.Tensor, output_path: str, fps: int = 30):
     ).clip(0, 255).astype(np.uint8)
 
     h, w = frames_np.shape[1:3]
+
+    # Try ffmpeg first (proper H.264, browser-playable)
+    if _write_ffmpeg(frames_np, output_path, fps, h, w):
+        return
+
+    # Fallback: OpenCV mp4v (may not play in browsers)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError("No usable video codec found")
     for i in range(frames_np.shape[0]):
         frame_bgr = cv2.cvtColor(frames_np[i], cv2.COLOR_RGB2BGR)
         writer.write(frame_bgr)
     writer.release()
+
+
+_FFMPEG_PATH = None
+
+
+def _get_ffmpeg():
+    """Return path to ffmpeg binary if available."""
+    global _FFMPEG_PATH
+    if _FFMPEG_PATH is None:
+        try:
+            import imageio_ffmpeg
+            _FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            _FFMPEG_PATH = ""
+    return _FFMPEG_PATH or None
+
+
+def _write_ffmpeg(frames, output_path, fps, h, w):
+    """Encode frames to H.264 MP4 via ffmpeg subprocess."""
+    ffmpeg = _get_ffmpeg()
+    if not ffmpeg:
+        return False
+
+    # Pipe raw RGB24 frames to ffmpeg, encode to H.264 MP4
+    import subprocess
+    cmd = [
+        ffmpeg, "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-s", f"{w}x{h}",
+        "-pix_fmt", "rgb24",
+        "-r", str(fps),
+        "-i", "pipe:0",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-v", "quiet",
+        output_path,
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        proc.stdin.write(frames.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=60)
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def _calculate_psnr(original: torch.Tensor, reconstructed: torch.Tensor) -> float:
@@ -174,13 +238,12 @@ def _calculate_psnr(original: torch.Tensor, reconstructed: torch.Tensor) -> floa
 
 @app.post("/api/compress")
 async def compress_video(file: UploadFile = File(...)):
-    """Upload a video, compress it, and return job metadata.
+    """Upload a video and start background compression.
 
-    Returns a JSON body with ``job_id``, ``original_size``,
-    ``compressed_size``, ``compression_ratio``, ``psnr``,
-    ``processing_time``, ``compressed_url``, and ``decompressed_url``.
+    Returns ``job_id`` immediately.  The frontend should then connect
+    to ``GET /api/compress/{job_id}/progress`` (SSE) for streaming
+    progress updates.
     """
-    # ── Validate file extension ──
     filename = file.filename or "video.mp4"
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -190,7 +253,6 @@ async def compress_video(file: UploadFile = File(...)):
             f"Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
-    # ── Prepare directories ──
     job_id = str(uuid.uuid4())
     job_dir = OUTPUT_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -200,87 +262,213 @@ async def compress_video(file: UploadFile = File(...)):
     latent_path = job_dir / "compressed.pt"
     video_path = job_dir / "reconstructed.mp4"
 
-    original_size = 0
-    start_time = time.time()
-
-    # ── Save uploaded file ──
+    # Save upload
     try:
         async with aiofiles.open(temp_path, "wb") as f:
             content = await file.read()
-            if len(content) > MAX_UPLOAD_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File exceeds {cfg.webui.max_upload_mb} MB limit",
-                )
             await f.write(content)
         original_size = os.path.getsize(temp_path)
-    except HTTPException:
-        raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to save upload: {exc}"
-        )
+        raise HTTPException(status_code=500, detail=f"Failed to save upload: {exc}")
 
-    # ── Run compression pipeline ──
-    try:
-        model = get_model()
-        device = next(model.parameters()).device
-
-        frames_tensor = _preprocess_video(
-            str(temp_path),
-            target_frames=cfg.model.clip_frames,
-            frame_size=cfg.model.frame_size,
-        ).to(device)
-
-        with torch.no_grad():
-            latent = model.compress(frames_tensor)
-            reconstructed = model.decompress(latent)
-
-        # Persist latent
-        model.save_compressed(latent, str(latent_path))
-        compressed_size = latent_path.stat().st_size
-
-        # Persist reconstructed video
-        _postprocess_video(reconstructed, str(video_path))
-
-        # Metrics
-        processing_time = time.time() - start_time
-        try:
-            psnr = round(
-                _calculate_psnr(frames_tensor.cpu(), reconstructed.cpu()), 2
-            )
-        except Exception:
-            psnr = None
-
-        compression_ratio = (
-            round(original_size / compressed_size, 2)
-            if compressed_size > 0
-            else 0.0
-        )
-
-    except Exception as exc:
-        # Cleanup on failure
-        for p in (temp_path,):
-            if p.exists():
-                p.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=500, detail=f"Compression failed: {exc}"
-        )
-
-    # ── Cleanup temp upload ──
-    if temp_path.exists():
-        temp_path.unlink(missing_ok=True)
-
-    # ── Store job result ──
-    result = {
+    # Store initial job
+    jobs[job_id] = {
         "job_id": job_id,
         "original_filename": filename,
         "original_size": original_size,
-        "compressed_size": compressed_size,
         "latent_path": str(latent_path),
         "video_path": str(video_path),
-        "compression_ratio": compression_ratio,
-        "psnr": psnr,
+        "status": "processing",
+        "progress": 0,
+        "progress_text": "Starting compression...",
+        "compressed_size": 0,
+        "compression_ratio": 0,
+        "psnr": None,
+        "processing_time": 0,
+    }
+
+    # Run compression in background thread
+    threading.Thread(
+        target=_run_compression,
+        args=(job_id, str(temp_path), str(latent_path), str(video_path), original_size),
+        daemon=True,
+    ).start()
+
+    return {"job_id": job_id}
+
+
+def _run_compression(job_id, temp_path, latent_path, video_path, original_size):
+    """Background compression worker — updates jobs[job_id] with progress."""
+
+    def update(progress, text):
+        j = jobs.get(job_id)
+        if j:
+            j["progress"] = progress
+            j["progress_text"] = text
+
+    try:
+        update(10, "Loading model...")
+        model = get_model()
+        device = next(model.parameters()).device
+
+        update(20, "Reading video frames...")
+        frames_tensor, orig_count = _preprocess_video(
+            temp_path, frame_size=cfg.model.frame_size,
+        )
+        frames_tensor = frames_tensor.to(device)
+        total_padded = frames_tensor.shape[2]
+        clip = cfg.model.clip_frames  # 16
+        num_clips = (total_padded + clip - 1) // clip
+
+        latents = []
+        reconstructions = []
+        start_time = time.time()
+        with torch.no_grad():
+            for i, start in enumerate(range(0, total_padded, clip)):
+                end = min(start + clip, total_padded)
+                chunk = frames_tensor[:, :, start:end, :, :]
+                if chunk.shape[2] < clip:
+                    pad = torch.zeros(1, 3, clip - chunk.shape[2], chunk.shape[3], chunk.shape[4],
+                                      device=device)
+                    chunk = torch.cat([chunk, pad], dim=2)
+                lat = model.compress(chunk)
+                recon = model.decompress(lat)
+                latents.append(lat)
+                reconstructions.append(recon)
+
+                pct = 20 + int(60 * (i + 1) / num_clips)
+                update(pct, f"Compressing... clip {i + 1}/{num_clips}")
+
+        update(80, "Saving results...")
+        reconstructed = torch.cat(reconstructions, dim=2)
+        latent_concat = torch.cat(latents, dim=2)
+
+        if orig_count < reconstructed.shape[2]:
+            reconstructed = reconstructed[:, :, :orig_count, :, :]
+            # Trim latent proportionally
+            lt = latent_concat.shape[2]
+            latent_concat = latent_concat[:, :, :int(lt * orig_count / total_padded), :, :]
+
+        model.save_compressed(latent_concat, latent_path)
+        compressed_size = Path(latent_path).stat().st_size
+        _postprocess_video(reconstructed, video_path)
+
+        processing_time = time.time() - start_time
+        try:
+            psnr = round(_calculate_psnr(frames_tensor[:, :, :orig_count, :, :].cpu(),
+                                         reconstructed.cpu()), 2)
+        except Exception:
+            psnr = None
+
+        compression_ratio = round(original_size / compressed_size, 2) if compressed_size > 0 else 0.0
+
+        update(100, "Complete")
+        j = jobs.get(job_id)
+        if j:
+            j.update({
+                "status": "completed",
+                "progress": 100,
+                "progress_text": "Complete",
+                "compressed_size": compressed_size,
+                "compression_ratio": compression_ratio,
+                "psnr": psnr,
+                "processing_time": round(processing_time, 2),
+                "compressed_url": f"/api/download/{job_id}/compressed",
+                "decompressed_url": f"/api/download/{job_id}/video",
+            })
+
+    except Exception as exc:
+        j = jobs.get(job_id)
+        if j:
+            j.update({"status": "error", "progress_text": str(exc), "progress": -1})
+    finally:
+        t = Path(temp_path)
+        if t.exists():
+            t.unlink(missing_ok=True)
+
+
+@app.get("/api/compress/{job_id}/progress")
+async def compress_progress(job_id: str):
+    """SSE endpoint — streams compression progress updates."""
+
+    async def event_stream():
+        while True:
+            j = jobs.get(job_id)
+            if j is None:
+                yield f"data: {json.dumps({'error': 'Job not found'})}\n\n"
+                return
+            yield f"data: {json.dumps({'progress': j['progress'], 'text': j['progress_text'], 'status': j['status']})}\n\n"
+            if j["status"] in ("completed", "error"):
+                return
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@app.post("/api/decompress")
+async def decompress_latent(file: UploadFile = File(None)):
+    """Decompress a latent ``.pt`` file to video.
+
+    If a file is uploaded, it is decompressed.  Otherwise the most
+    recent compression job's latent file is used.
+    """
+    job_id = str(uuid.uuid4())
+    job_dir = OUTPUT_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    video_path = job_dir / "reconstructed.mp4"
+
+    if file is not None:
+        filename = file.filename or "latent.pt"
+        if not filename.lower().endswith(".pt"):
+            raise HTTPException(status_code=400, detail="Only .pt latent files are accepted")
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path = UPLOAD_DIR / f"{job_id}.pt"
+        try:
+            async with aiofiles.open(temp_path, "wb") as f:
+                content = await file.read()
+                await f.write(content)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to save upload: {exc}")
+        latent_path = temp_path
+    else:
+        # No file uploaded — use the most recent compression job's latent
+        if not jobs:
+            raise HTTPException(status_code=400,
+                detail="No latent file uploaded and no previous compression jobs found")
+        latest = max(jobs.values(), key=lambda j: j.get("processing_time", 0))
+        latent_path = Path(latest.get("latent_path", ""))
+        if not latent_path.is_file():
+            raise HTTPException(status_code=400,
+                detail="No latent file found from previous jobs")
+        filename = latent_path.name
+
+    start_time = time.time()
+    try:
+        model = get_model()
+        device = next(model.parameters()).device
+        latent = model.load_compressed(str(latent_path)).to(device)
+
+        with torch.no_grad():
+            reconstructed = model.decompress(latent)
+
+        _postprocess_video(reconstructed, str(video_path))
+        processing_time = time.time() - start_time
+
+    except Exception as exc:
+        if file is not None and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Decompression failed: {exc}")
+
+    if file is not None and temp_path.exists():
+        temp_path.unlink(missing_ok=True)
+
+    result = {
+        "job_id": job_id,
+        "original_filename": filename,
+        "video_path": str(video_path),
         "processing_time": round(processing_time, 2),
         "status": "completed",
     }
@@ -288,12 +476,7 @@ async def compress_video(file: UploadFile = File(...)):
 
     return {
         "job_id": job_id,
-        "original_size": original_size,
-        "compressed_size": compressed_size,
-        "compression_ratio": compression_ratio,
-        "psnr": psnr,
         "processing_time": round(processing_time, 2),
-        "compressed_url": f"/api/download/{job_id}/compressed",
         "decompressed_url": f"/api/download/{job_id}/video",
     }
 
@@ -320,7 +503,7 @@ async def download_compressed(job_id: str):
 
 @app.get("/api/download/{job_id}/video")
 async def download_video(job_id: str):
-    """Download the decompressed/reconstructed video for a completed job."""
+    """Stream the decompressed video (supports browser range requests)."""
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -331,12 +514,7 @@ async def download_video(job_id: str):
     return FileResponse(
         str(video_path),
         media_type="video/mp4",
-        filename=f"{job_id}_reconstructed.mp4",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="{job_id}_reconstructed.mp4"'
-            )
-        },
+        headers={"Accept-Ranges": "bytes"},
     )
 
 
@@ -356,7 +534,6 @@ async def startup():
     print("=" * 50)
     print("  Neural Video Compressor — WebUI")
     print(f"  Host: {cfg.webui.host}:{cfg.webui.port}")
-    print(f"  Max upload: {cfg.webui.max_upload_mb} MB")
     print(f"  Output dir: {OUTPUT_DIR}")
     print("=" * 50)
 
