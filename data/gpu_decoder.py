@@ -15,7 +15,7 @@ except Exception:
     pass
 
 
-def decode_gpu(video_path, frame_size=128):
+def decode_gpu(video_path, frame_height=720, frame_width=1280):
     """GPU-decode the full video via FFmpeg hardware acceleration.
 
     Tries D3D11VA first (Windows native), then CUDA, then CPU fallback.
@@ -23,7 +23,7 @@ def decode_gpu(video_path, frame_size=128):
     """
     if _FFMPEG is not None:
         for hw in ("d3d11va", "cuda"):
-            frames = _ffmpeg_decode(video_path, frame_size, hw)
+            frames = _ffmpeg_decode(video_path, frame_height, frame_width, hw)
             if frames is not None:
                 return frames
 
@@ -32,11 +32,11 @@ def decode_gpu(video_path, frame_size=128):
         import decord
         vr = decord.VideoReader(str(video_path), ctx=decord.cpu(0))
         batch = vr.get_batch(list(range(len(vr)))).asnumpy()
-        if batch.shape[1] != frame_size:
+        if batch.shape[1] != frame_height:
             import cv2
-            out = np.zeros((len(vr), frame_size, frame_size, 3), dtype=np.uint8)
+            out = np.zeros((len(vr), frame_height, frame_width, 3), dtype=np.uint8)
             for i in range(len(vr)):
-                out[i] = cv2.resize(batch[i], (frame_size, frame_size))
+                out[i] = cv2.resize(batch[i], (frame_width, frame_height))
             return out
         return batch
     except Exception:
@@ -51,7 +51,7 @@ def decode_gpu(video_path, frame_size=128):
         if not ret:
             break
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(frame, (frame_size, frame_size))
+        frame = cv2.resize(frame, (frame_width, frame_height))
         frames.append(frame)
     cap.release()
     if not frames:
@@ -59,13 +59,13 @@ def decode_gpu(video_path, frame_size=128):
     return np.stack(frames, axis=0)
 
 
-def _ffmpeg_decode(video_path, frame_size, hwaccel):
+def _ffmpeg_decode(video_path, frame_height, frame_width, hwaccel):
     """Decode full video with ffmpeg + *hwaccel*.  Returns array or None."""
     args = [
         _FFMPEG,
         "-hwaccel", hwaccel,
         "-i", str(video_path),
-        "-vf", f"scale={frame_size}:{frame_size}",
+        "-vf", f"scale={frame_width}:{frame_height}",
         "-pix_fmt", "rgb24",
         "-f", "rawvideo",
         "-v", "quiet",
@@ -80,10 +80,10 @@ def _ffmpeg_decode(video_path, frame_size, hwaccel):
         return None
 
     raw = np.frombuffer(result.stdout, dtype=np.uint8)
-    n = len(raw) // (frame_size * frame_size * 3)
+    n = len(raw) // (frame_height * frame_width * 3)
     if n == 0:
         return None
-    return raw[: n * frame_size * frame_size * 3].reshape(n, frame_size, frame_size, 3)
+    return raw[: n * frame_height * frame_width * 3].reshape(n, frame_height, frame_width, 3)
 
 
 def probe_frame_count(video_path):

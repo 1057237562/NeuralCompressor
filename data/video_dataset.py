@@ -26,11 +26,12 @@ class VideoDataset(Dataset[torch.Tensor]):
     Output: ``(C, T, H, W)``, values ``[-1, 1]``.
     """
 
-    def __init__(self, video_dir, clip_frames=16, frame_size=128, mode="train"):
+    def __init__(self, video_dir, clip_frames=16, frame_height=720, frame_width=1280, mode="train"):
         super().__init__()
         self.video_dir = Path(video_dir)
         self.clip_frames = clip_frames
-        self.frame_size = frame_size
+        self.frame_height = frame_height
+        self.frame_width = frame_width
         self.mode = mode
 
         if not self.video_dir.exists():
@@ -83,7 +84,7 @@ class VideoDataset(Dataset[torch.Tensor]):
 
         # GPU decode once, save to disk
         print(f"  [GPU decode] {Path(video_path).name} ({Path(video_path).stat().st_size / 1024**2:.0f} MB)")
-        arr = decode_gpu(video_path, self.frame_size)
+        arr = decode_gpu(video_path, self.frame_height, self.frame_width)
         np.save(cache_path, arr)
         print(f"  [cached] {cache_path.name} ({cache_path.stat().st_size / 1024**2:.0f} MB)")
         return np.load(cache_path, mmap_mode="r")
@@ -100,7 +101,7 @@ class VideoDataset(Dataset[torch.Tensor]):
         total = len(frames)
 
         clip = np.full(
-            (self.clip_frames, self.frame_size, self.frame_size, 3),
+            (self.clip_frames, self.frame_height, self.frame_width, 3),
             -1.0, dtype=np.float32,
         )
         n = min(self.clip_frames, max(0, total - start_frame))
@@ -113,22 +114,23 @@ class VideoDataset(Dataset[torch.Tensor]):
 
 
 def create_dataloader(
-    video_dir, batch_size=16, clip_frames=16, frame_size=128,
+    video_dir, batch_size=16, clip_frames=16, frame_height=720, frame_width=1280,
     num_workers=0, shuffle=True,
 ):
-    """Build a :class:`DataLoader` with GPU decode + disk cache.
+    """Build a :class:`DataLoader` with GPU-accelerated decode.
 
     Uses ``num_workers=0`` — GPU decode is not fork-safe.
 
     Returns
     -------
     DataLoader
-        Yields ``(B, 3, clip_frames, frame_size, frame_size)`` tensors.
+        Yields ``(B, 3, clip_frames, frame_height, frame_width)`` tensors.
     """
     dataset = VideoDataset(
         video_dir=video_dir,
         clip_frames=clip_frames,
-        frame_size=frame_size,
+        frame_height=frame_height,
+        frame_width=frame_width,
     )
     return DataLoader(
         dataset,
