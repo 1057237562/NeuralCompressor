@@ -13,7 +13,8 @@ class ModelConfig:
     # Input/output
     input_channels: int = 3  # RGB
     clip_frames: int = 16  # frames per clip (T)
-    frame_size: int = 128  # H, W (resize to square)
+    frame_height: int = 720  # H
+    frame_width: int = 1280  # W
 
     # Architecture stages — single source of truth for encoder/decoder
     # Each tuple: (out_channels, temporal_stride, spatial_stride).
