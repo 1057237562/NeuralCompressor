@@ -1,0 +1,6 @@
+dataset/
+__pycache__/
+*.pyc
+checkpoints/
+outputs/
+.sisyphus/

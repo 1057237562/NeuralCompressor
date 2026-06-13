@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neural Video Compressor</title>
+  <meta name="description" content="AI-powered video compression using deep neural networks. Upload, compress, and download with state-of-the-art quality.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div class="app-container">
+
+    <!-- ═══ Header ═══ -->
+    <header class="app-header">
+      <h1 class="app-title">&#127916; Neural Video Compressor</h1>
+      <p class="app-subtitle">
+        Compress videos with deep neural networks &mdash; upload a file and let the model do the rest.
+      </p>
+    </header>
+
+    <!-- ═══ Upload Section ═══ -->
+    <section id="uploadSection" class="upload-section">
+
+      <!-- Drop Zone -->
+      <div id="dropZone" class="drop-zone" role="button" tabindex="0" aria-label="Upload a video file">
+        <div class="drop-zone-icon">
+          <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <p class="drop-zone-text">Drag &amp; drop your video here</p>
+        <p class="drop-zone-hint">or <strong>browse files</strong> to upload</p>
+        <span class="drop-zone-formats">MP4 &bull; AVI &bull; MOV &bull; MKV &bull; WEBM</span>
+        <input id="fileInput" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,video/mp4,video/x-msvideo,video/quicktime,video/x-matroska,video/webm" aria-hidden="true">
+      </div>
+
+      <!-- File Info -->
+      <div id="fileInfo" class="file-info">
+        <div class="file-info-icon">
+          <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+        </div>
+        <div class="file-info-details">
+          <div id="fileName" class="file-info-name">video.mp4</div>
+          <div id="fileSize" class="file-info-size">0 B</div>
+        </div>
+        <button id="fileRemove" class="file-info-remove" aria-label="Remove file" title="Remove file">&times;</button>
+      </div>
+
+      <!-- Video Preview -->
+      <div id="videoPreview" class="video-preview">
+        <video id="videoPlayer" controls preload="metadata" playsinline>
+          <source id="videoSource" src="">
+        </video>
+      </div>
+
+      <!-- Action Bar -->
+      <div class="action-bar">
+        <button id="compressBtn" class="btn btn-primary" disabled>
+          &#9889; Compress Video
+        </button>
+      </div>
+
+    </section>
+
+    <!-- ═══ Progress Section ═══ -->
+    <section id="progressSection" class="progress-section">
+      <div class="progress-card">
+        <div class="progress-spinner"></div>
+        <p id="progressLabel" class="progress-label">Processing...</p>
+        <p id="progressStatus" class="progress-status">0%</p>
+        <div class="progress-bar">
+          <div id="progressFill" class="progress-bar-fill"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Results Section ═══ -->
+    <section id="resultsSection" class="results-section">
+
+      <div class="results-header">
+        <h2 class="results-title">Compression Complete</h2>
+        <p class="results-subtitle" id="resultJobId"></p>
+      </div>
+
+      <!-- Stats Grid -->
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Original Size</div>
+          <div class="stat-value info" id="statOriginalSize">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Compressed Size</div>
+          <div class="stat-value accent" id="statCompressedSize">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Compression Ratio</div>
+          <div class="stat-value success" id="statRatio">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">PSNR</div>
+          <div class="stat-value" id="statPsnr">—</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Processing Time</div>
+          <div class="stat-value" id="statTime">—</div>
+        </div>
+      </div>
+
+      <!-- Video Comparison -->
+      <div class="comparison-section">
+        <div class="comparison-grid">
+          <div class="comparison-card">
+            <div class="comparison-label">
+              Original
+              <span class="badge badge-original">source</span>
+            </div>
+            <video id="originalVideo" controls preload="metadata" playsinline></video>
+          </div>
+          <div class="comparison-card">
+            <div class="comparison-label">
+              Decompressed
+              <span class="badge badge-compressed">output</span>
+            </div>
+            <video id="decompressedVideo" controls preload="metadata" playsinline>
+              <source id="decompressedSource" src="">
+            </video>
+          </div>
+        </div>
+      </div>
+
+      <!-- Download Actions -->
+      <div class="download-actions">
+        <button id="downloadCompressed" class="btn btn-success">
+          &#128188; Download Compressed Matrix (.pt)
+        </button>
+        <button id="downloadDecompressed" class="btn btn-primary">
+          &#128229; Download Decompressed Video (.mp4)
+        </button>
+      </div>
+
+      <!-- Reset -->
+      <div class="reset-action">
+        <button id="resetBtn" class="btn btn-ghost">
+          Compress Another Video
+        </button>
+      </div>
+
+    </section>
+
+    <!-- ═══ Footer ═══ -->
+    <footer class="app-footer">
+      <p>Neural Video Compressor &mdash; Powered by deep neural networks</p>
+    </footer>
+
+  </div>
+
+  <!-- ═══ Toast Container ═══ -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- ═══ Scripts ═══ -->
+  <script src="app.js"></script>
+
+</body>
+</html>
