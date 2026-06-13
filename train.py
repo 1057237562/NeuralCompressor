@@ -20,6 +20,7 @@ from tqdm import tqdm
 from config import cfg
 from model.compressor import VideoCompressor
 from data.video_dataset import VideoDataset
+from data.prefetch import PrefetchLoader
 
 
 def parse_args(argv=None):
@@ -63,6 +64,12 @@ def parse_args(argv=None):
         default=None,
         help='Device: "cuda" or "cpu" (default: auto-detect)',
     )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help=f"DataLoader workers (default: {cfg.train.num_workers}, 0=main-process only)",
+    )
     return parser.parse_args(argv)
 
 
@@ -70,9 +77,10 @@ def train_epoch(model, dataloader, optimizer, device, epoch, log_every,
                 grad_accum_steps=1):
     """Run one training epoch with optional gradient accumulation.
 
-    Gradient accumulation simulates a larger batch size without extra
-    GPU memory: gradients are summed over *grad_accum_steps* micro-batches
-    before the optimizer steps.
+    Gradients are summed over *grad_accum_steps* micro-batches before
+    stepping.  When the total number of batches is smaller than the
+    accumulation window, accumulation is disabled to avoid partial
+    gradient scaling.
 
     Args:
         model: VideoCompressor model.
@@ -81,7 +89,7 @@ def train_epoch(model, dataloader, optimizer, device, epoch, log_every,
         device: torch device.
         epoch: Current epoch number (for logging).
         log_every: Log loss every N steps.
-        grad_accum_steps: Number of batches to accumulate before stepping.
+        grad_accum_steps: Target accumulation steps (clamped to num_batches).
 
     Returns:
         Average training loss for the epoch.
@@ -89,9 +97,15 @@ def train_epoch(model, dataloader, optimizer, device, epoch, log_every,
     model.train()
     running_loss = 0.0
     num_batches = len(dataloader)
-    mse_loss_fn = nn.MSELoss()
 
-    pbar = tqdm(dataloader, desc=f"Epoch {epoch}", leave=False)
+    # Clamp accumulation to the actual batch count
+    accum = min(grad_accum_steps, num_batches)
+
+    mse_loss_fn = nn.MSELoss()
+    accum_loss = 0.0
+    accum_count = 0
+
+    pbar = tqdm(dataloader, desc=f"Epoch {epoch}", leave=True, ncols=100)
     for step, batch in enumerate(pbar):
         x = batch.to(device, non_blocking=True)
 
@@ -101,19 +115,21 @@ def train_epoch(model, dataloader, optimizer, device, epoch, log_every,
         reg_loss = cfg.model.loss_lambda_latent_reg * latent.abs().mean()
         loss = mse_loss + reg_loss
 
-        # Scale loss so the gradient magnitude matches the effective batch size
-        loss = loss / grad_accum_steps
+        loss = loss / accum
         loss.backward()
+        accum_count += 1
+        accum_loss += loss.item() * accum  # un-scaled for logging
 
-        # Step only after accumulating enough gradients
-        if (step + 1) % grad_accum_steps == 0 or (step + 1) == num_batches:
+        if accum_count == accum or (step + 1) == num_batches:
             optimizer.step()
             optimizer.zero_grad()
+            running_loss += accum_loss
+            pbar.set_postfix({"loss": f"{accum_loss / (accum_count or 1):.6f}"})
+            accum_loss = 0.0
+            accum_count = 0
 
-        running_loss += (loss.item() * grad_accum_steps)  # un-scale for logging
-
-        if step % log_every == 0:
-            pbar.set_postfix({"loss": f"{loss.item() * grad_accum_steps:.6f}"})
+        elif step % log_every == 0:
+            pbar.set_postfix({"loss": f"{loss.item() * accum:.6f}"})
 
     return running_loss / num_batches
 
@@ -136,7 +152,7 @@ def validate(model, dataloader, device):
     num_batches = len(dataloader)
     mse_loss_fn = nn.MSELoss()
 
-    for batch in dataloader:
+    for batch in tqdm(dataloader, desc="  Validate", leave=False, ncols=100):
         x = batch.to(device, non_blocking=True)
 
         reconstructed, latent = model(x)
@@ -342,24 +358,37 @@ def main():
         val_split=0.1,
     )
     pin_memory = device.type == "cuda"
+    grad_accum = cfg.train.gradient_accumulation_steps
+    nw = args.num_workers if args.num_workers is not None else cfg.train.num_workers
 
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=cfg.train.num_workers,
+        num_workers=nw,
         pin_memory=pin_memory,
+        persistent_workers=nw > 0,
+        prefetch_factor=2 if nw > 0 else None,
     )
+    # Wrap with background-thread prefetch so CPU decode overlaps GPU compute.
+    # On Windows this is faster than multiprocessing workers (spawn overhead).
+    if nw == 0:
+        train_loader = PrefetchLoader(train_loader, max_queue=3)
     val_loader = DataLoader(
         val_dataset,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=cfg.train.num_workers,
+        num_workers=0,
         pin_memory=pin_memory,
     )
+    eff_batch = batch_size * grad_accum
     print(
         f"Data: {len(train_dataset)} train clips, "
         f"{len(val_dataset)} validation clips",
+    )
+    print(
+        f"Batch size: {batch_size} x {grad_accum} accumulate"
+        f" = effective {eff_batch}",
     )
 
     # ------------------------------------------------------------------
@@ -386,6 +415,7 @@ def main():
             device,
             epoch,
             cfg.train.log_every,
+            grad_accum_steps=grad_accum,
         )
 
         val_metrics = validate(model, val_loader, device)
@@ -404,4 +434,20 @@ def main():
         )
 
         # Periodic checkpoint
-        if epoch % cfg.train.save_every ==
+        if epoch % cfg.train.save_every == 0:
+            ckpt_path = checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
+            save_checkpoint(ckpt_path, model, optimizer, scheduler, epoch, val_loss)
+            print(f"  -> Checkpoint saved: {ckpt_path}")
+
+        # Best model
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_path = checkpoint_dir / "best_model.pt"
+            save_checkpoint(best_path, model, optimizer, scheduler, epoch, val_loss)
+            print(f"  -> Best model saved: {best_path} ({val_loss:.6f})")
+
+    print(f"\nTraining complete. Best validation loss: {best_val_loss:.6f}")
+
+
+if __name__ == "__main__":
+    main()

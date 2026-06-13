@@ -42,7 +42,8 @@ class ModelConfig:
 class TrainConfig:
     """Training hyperparameters."""
 
-    batch_size: int = 4
+    batch_size: int = 16
+    gradient_accumulation_steps: int = 2  # effective batch = 32
     epochs: int = 100
     learning_rate: float = 1e-3
     weight_decay: float = 1e-5
@@ -51,7 +52,7 @@ class TrainConfig:
 
     # Data
     video_dir: str = "data/videos"
-    num_workers: int = 0  # 0 = main process (works with frame cache)
+    num_workers: int = 0  # 0 = main process (GPU decode not fork-safe)
 
     # Checkpointing
     checkpoint_dir: str = "checkpoints"
