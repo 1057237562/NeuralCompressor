@@ -225,7 +225,7 @@ def run_compression_pipeline(
     # --- Load model ---
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = VideoCompressor()
-    checkpoint = torch.load(model_path, map_location=device)
+    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
     if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
         model.load_state_dict(checkpoint["model_state_dict"])
     else:

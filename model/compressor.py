@@ -92,7 +92,7 @@ class VideoCompressor(nn.Module):
         Returns:
             Latent tensor.
         """
-        return torch.load(filepath, map_location=map_location)
+        return torch.load(filepath, map_location=map_location, weights_only=True)
 
     def compression_ratio(self, input_shape):
         """Calculate the compression ratio for a given input shape.
