@@ -112,7 +112,8 @@ def get_model() -> VideoCompressor:
 
 def _preprocess_video(
     video_path: str,
-    frame_size: int,
+    frame_height: int,
+    frame_width: int,
 ) -> tuple[torch.Tensor, int]:
     """Read all frames from a video, pad T to a multiple of 16.
 
@@ -126,7 +127,7 @@ def _preprocess_video(
         if not ret:
             break
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(frame, (frame_size, frame_size))
+        frame = cv2.resize(frame, (frame_width, frame_height))
         frame = frame.astype(np.float32) / 127.5 - 1.0
         frames.append(frame)
     cap.release()
@@ -141,7 +142,7 @@ def _preprocess_video(
     remainder = original_count % clip
     if remainder != 0:
         pad_count = clip - remainder
-        pad = np.zeros((pad_count, frame_size, frame_size, 3), dtype=np.float32)
+        pad = np.zeros((pad_count, frame_height, frame_width, 3), dtype=np.float32)
         frames.extend(pad)
 
     tensor = torch.from_numpy(np.stack(frames)).permute(3, 0, 1, 2)  # (C, T, H, W)
@@ -313,7 +314,7 @@ def _run_compression(job_id, temp_path, latent_path, video_path, original_size):
 
         update(20, "Reading video frames...")
         frames_tensor, orig_count = _preprocess_video(
-            temp_path, frame_size=cfg.model.frame_size,
+            temp_path, frame_height=cfg.model.frame_height, frame_width=cfg.model.frame_width,
         )
         frames_tensor = frames_tensor.to(device)
         total_padded = frames_tensor.shape[2]

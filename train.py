@@ -233,12 +233,13 @@ class _VideoSubset(VideoDataset):
     without duplicating VideoDataset's frame-reading logic.
     """
 
-    def __init__(self, video_dir, clip_frames, frame_size, video_indices):
+    def __init__(self, video_dir, clip_frames, frame_height, frame_width, video_indices):
         # Bypass the default __init__ that scans all videos, and instead
         # initialise attributes manually with a filtered video list.
         self.video_dir = Path(video_dir)
         self.clip_frames = clip_frames
-        self.frame_size = frame_size
+        self.frame_height = frame_height
+        self.frame_width = frame_width
         self.mode = "train"
 
         all_videos = self._scan_videos()
@@ -250,13 +251,14 @@ class _VideoSubset(VideoDataset):
         self.clips = self._build_clip_index()
 
 
-def create_train_val_datasets(video_dir, clip_frames, frame_size, val_split=0.1):
+def create_train_val_datasets(video_dir, clip_frames, frame_height, frame_width, val_split=0.1):
     """Create train and validation datasets with video-level splitting.
 
     Args:
         video_dir: Directory containing video files.
         clip_frames: Number of frames per clip.
-        frame_size: Spatial size (H=W) after resize.
+        frame_height: Height after resize.
+        frame_width: Width after resize.
         val_split: Fraction of videos reserved for validation (default 0.1).
 
     Returns:
@@ -275,7 +277,8 @@ def create_train_val_datasets(video_dir, clip_frames, frame_size, val_split=0.1)
         dataset = VideoDataset(
             video_dir,
             clip_frames=clip_frames,
-            frame_size=frame_size,
+            frame_height=frame_height,
+            frame_width=frame_width,
         )
         return dataset, dataset
 
@@ -290,10 +293,10 @@ def create_train_val_datasets(video_dir, clip_frames, frame_size, val_split=0.1)
     val_indices = [all_videos.index(v) for v in val_videos]
 
     train_dataset = _VideoSubset(
-        video_dir, clip_frames, frame_size, train_indices,
+        video_dir, clip_frames, frame_height, frame_width, train_indices,
     )
     val_dataset = _VideoSubset(
-        video_dir, clip_frames, frame_size, val_indices,
+        video_dir, clip_frames, frame_height, frame_width, val_indices,
     )
 
     return train_dataset, val_dataset
@@ -354,7 +357,8 @@ def main():
     train_dataset, val_dataset = create_train_val_datasets(
         video_dir=args.video_dir,
         clip_frames=cfg.model.clip_frames,
-        frame_size=cfg.model.frame_size,
+        frame_height=cfg.model.frame_height,
+        frame_width=cfg.model.frame_width,
         val_split=0.1,
     )
     pin_memory = device.type == "cuda"

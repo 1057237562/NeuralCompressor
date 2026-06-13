@@ -20,7 +20,8 @@ def compress_video(
     video_path,
     model,
     output_path,
-    frame_size=128,
+    frame_height=720,
+    frame_width=1280,
     max_frames=None,
 ):
     """Read a video file, encode it to a latent representation, and save it.
@@ -29,7 +30,8 @@ def compress_video(
         video_path: Path to input video file.
         model: VideoCompressor model instance in eval mode.
         output_path: Where to save the ``.pt`` latent file.
-        frame_size: Spatial size to resize frames to (H=W=frame_size).
+        frame_height: Height to resize frames to.
+        frame_width: Width to resize frames to.
         max_frames: If set, limit processing to this many frames.
 
     Returns:
@@ -43,7 +45,7 @@ def compress_video(
         if not ret:
             break
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (frame_size, frame_size))
+        resized = cv2.resize(rgb, (frame_width, frame_height))
         frames.append(resized)
     cap.release()
 
@@ -69,7 +71,7 @@ def compress_video(
     if remainder != 0:
         pad_count = clip_frames - remainder
         # Pad with zeros at the end along the temporal dimension
-        pad_tensor = frames_tensor.new_zeros((1, 3, pad_count, frame_size, frame_size))
+        pad_tensor = frames_tensor.new_zeros((1, 3, pad_count, frame_height, frame_width))
         frames_tensor = torch.cat([frames_tensor, pad_tensor], dim=2)
     padded_frames_count = frames_tensor.shape[2]
 
@@ -92,7 +94,8 @@ def decompress_video(
     latent_path,
     model,
     output_path,
-    frame_size=128,
+    frame_height=720,
+    frame_width=1280,
     original_frames=None,
 ):
     """Load a latent representation, decode to video, and write as MP4.
@@ -101,7 +104,8 @@ def decompress_video(
         latent_path: Path to ``.pt`` latent file saved by ``compress_video()``.
         model: VideoCompressor model instance in eval mode.
         output_path: Where to write the reconstructed ``.mp4`` video.
-        frame_size: Spatial size of the reconstructed frames (H=W=frame_size).
+        frame_height: Height of the reconstructed frames.
+        frame_width: Width of the reconstructed frames.
         original_frames: If set, trim output to this many frames (undo padding).
 
     Returns:
@@ -198,7 +202,8 @@ def run_compression_pipeline(
     video_path,
     model_path,
     output_dir,
-    frame_size=128,
+    frame_height=720,
+    frame_width=1280,
 ):
     """End-to-end compression pipeline: compress, decompress, and evaluate.
 
@@ -206,7 +211,8 @@ def run_compression_pipeline(
         video_path: Path to input video file.
         model_path: Path to ``.pt`` checkpoint (state_dict or full model).
         output_dir: Directory for output files (created if needed).
-        frame_size: Spatial size to resize frames to (H=W=frame_size).
+        frame_height: Height to resize frames to.
+        frame_width: Width to resize frames to.
 
     Returns:
         Dict with keys:
@@ -240,7 +246,7 @@ def run_compression_pipeline(
     compressed_path = output_dir / "compressed.pt"
     t0 = time.time()
     latent, orig_frames, padded_frames = compress_video(
-        video_path, model, str(compressed_path), frame_size=frame_size,
+        video_path, model, str(compressed_path), frame_height=frame_height, frame_width=frame_width,
     )
     compressed_size = compressed_path.stat().st_size
 
@@ -248,7 +254,7 @@ def run_compression_pipeline(
     reconstructed_path = output_dir / "reconstructed.mp4"
     recon_tensor = decompress_video(
         str(compressed_path), model, str(reconstructed_path),
-        frame_size=frame_size, original_frames=orig_frames,
+        frame_height=frame_height, frame_width=frame_width, original_frames=orig_frames,
     )
     t1 = time.time()
 
@@ -260,7 +266,7 @@ def run_compression_pipeline(
         if not ret:
             break
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (frame_size, frame_size))
+        resized = cv2.resize(rgb, (frame_width, frame_height))
         orig_frames_list.append(resized)
     cap.release()
 
