@@ -1,28 +1,25 @@
-"""Video dataset loader with GPU-accelerated decoding.
+"""Video dataset loader — streaming GPU decode, no full-video cache.
 
-Decodes each video *once* via GPU (FFmpeg NVDEC) and saves as
-``.cache.npy`` alongside the video.  Subsequent runs memory-map
-the cache — near-instant, near-zero RAM.
+Each ``__getitem__`` decodes exactly ``clip_frames`` (16) frames via
+FFmpeg GPU (D3D11VA).  Memory usage is bounded to ~16×1280×720×3 bytes
+(~44 MB) per clip — independent of video length.
 """
 
-import hashlib
 import torch
 from torch.utils.data import Dataset, DataLoader
 import numpy as np
 from pathlib import Path
+import subprocess
 
-from data.gpu_decoder import decode_gpu, probe_frame_count
+from data.gpu_decoder import probe_frame_count, _FFMPEG, _ffmpeg_decode
 
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
 
 class VideoDataset(Dataset[torch.Tensor]):
-    """Dataset with GPU decode + disk cache + mmap.
+    """Streaming dataset — GPU-decodes 16 frames per clip, no cache.
 
-    On first access each video is GPU-decoded once and saved to
-    ``.cache.npy``.  Every subsequent access (including future runs)
-    loads via ``np.load(mmap_mode='r')`` — instant, near-zero RAM.
-
+    Memory: ~44 MB per clip, independent of video length.
     Output: ``(C, T, H, W)``, values ``[-1, 1]``.
     """
 
@@ -46,7 +43,7 @@ class VideoDataset(Dataset[torch.Tensor]):
         print(f"[VideoDataset] {len(self.videos)} video(s) in {video_dir}")
 
         self.clips = self._build_clip_index()
-        print(f"[VideoDataset] {len(self.clips)} clip(s) — GPU decode + disk cache")
+        print(f"[VideoDataset] {len(self.clips)} clip(s) — streaming GPU decode")
 
     # ------------------------------------------------------------------
 
@@ -55,10 +52,6 @@ class VideoDataset(Dataset[torch.Tensor]):
         for ext in VIDEO_EXTENSIONS:
             videos.extend(sorted(self.video_dir.rglob(f"*{ext}")))
         return videos
-
-    def _cache_path(self, video_path):
-        h = hashlib.md5(str(video_path).encode()).hexdigest()[:12]
-        return video_path.parent / f".{video_path.stem}.{h}.cache.npy"
 
     def _build_clip_index(self):
         clips = []
@@ -74,20 +67,33 @@ class VideoDataset(Dataset[torch.Tensor]):
                     clips.append((vid_idx, start))
         return clips
 
-    def _load_video(self, video_path):
-        """Return frames via GPU decode + disk cache or mmap."""
-        cache_path = self._cache_path(video_path)
+    def _decode_clip(self, video_path, start_frame):
+        """GPU-decode exactly *clip_frames* frames starting at *start_frame*.
 
-        # Disk cache hit
-        if cache_path.is_file():
-            return np.load(cache_path, mmap_mode="r")
+        Uses FFmpeg with D3D11VA.  Returns (n, H, W, 3) uint8 RGB numpy array.
+        Falls back to decord CPU if GPU fails.
+        """
+        if _FFMPEG is not None and self.frame_height == self.frame_width:
+            # Fast path: square frames, ffmpeg available
+            arr = _ffmpeg_decode(
+                video_path, self.frame_height, self.frame_width,
+                hwaccel="d3d11va", start_frame=start_frame, num_frames=self.clip_frames,
+            )
+            if arr is not None:
+                return arr
 
-        # GPU decode once, save to disk
-        print(f"  [GPU decode] {Path(video_path).name} ({Path(video_path).stat().st_size / 1024**2:.0f} MB)")
-        arr = decode_gpu(video_path, self.frame_height, self.frame_width)
-        np.save(cache_path, arr)
-        print(f"  [cached] {cache_path.name} ({cache_path.stat().st_size / 1024**2:.0f} MB)")
-        return np.load(cache_path, mmap_mode="r")
+        # Fallback: decord CPU
+        import decord
+        vr = decord.VideoReader(str(video_path), ctx=decord.cpu(0))
+        end = min(start_frame + self.clip_frames, len(vr))
+        batch = vr.get_batch(list(range(start_frame, end))).asnumpy()
+        if batch.shape[1] != self.frame_height:
+            import cv2
+            out = np.zeros((batch.shape[0], self.frame_height, self.frame_width, 3), dtype=np.uint8)
+            for i in range(batch.shape[0]):
+                out[i] = cv2.resize(batch[i], (self.frame_width, self.frame_height))
+            batch = out
+        return batch
 
     # ------------------------------------------------------------------
 
@@ -97,18 +103,15 @@ class VideoDataset(Dataset[torch.Tensor]):
     def __getitem__(self, idx):
         vid_idx, start_frame = self.clips[idx]
         video_path = self.videos[vid_idx]
-        frames = self._load_video(video_path)
-        total = len(frames)
+        frames = self._decode_clip(video_path, start_frame)
+        n = min(self.clip_frames, frames.shape[0])
 
         clip = np.full(
             (self.clip_frames, self.frame_height, self.frame_width, 3),
             -1.0, dtype=np.float32,
         )
-        n = min(self.clip_frames, max(0, total - start_frame))
         if n > 0:
-            clip[:n] = (
-                frames[start_frame : start_frame + n].astype(np.float32) / 127.5 - 1.0
-            )
+            clip[:n] = frames[:n].astype(np.float32) / 127.5 - 1.0
 
         return torch.from_numpy(clip).permute(3, 0, 1, 2)
 
@@ -117,15 +120,7 @@ def create_dataloader(
     video_dir, batch_size=16, clip_frames=16, frame_height=720, frame_width=1280,
     num_workers=0, shuffle=True,
 ):
-    """Build a :class:`DataLoader` with GPU-accelerated decode.
-
-    Uses ``num_workers=0`` — GPU decode is not fork-safe.
-
-    Returns
-    -------
-    DataLoader
-        Yields ``(B, 3, clip_frames, frame_height, frame_width)`` tensors.
-    """
+    """Build a streaming :class:`DataLoader` with GPU decode per clip."""
     dataset = VideoDataset(
         video_dir=video_dir,
         clip_frames=clip_frames,
