@@ -43,8 +43,8 @@ class ModelConfig:
 class TrainConfig:
     """Training hyperparameters."""
 
-    batch_size: int = 16
-    gradient_accumulation_steps: int = 2  # effective batch = 32
+    batch_size: int = 2  # reduced for 720p (was 4 for 128p)
+    gradient_accumulation_steps: int = 4  # effective batch = 8
     epochs: int = 100
     learning_rate: float = 1e-3
     weight_decay: float = 1e-5
