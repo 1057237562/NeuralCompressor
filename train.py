@@ -247,8 +247,10 @@ class _VideoSubset(VideoDataset):
 
         if not self.videos:
             raise ValueError("Empty video subset – no videos match the given indices.")
+        print(f"[VideoDataset] {len(self.videos)} video(s) in {video_dir}")
 
         self.clips = self._build_clip_index()
+        print(f"[VideoDataset] {len(self.clips)} clip(s) — streaming GPU decode")
 
 
 def create_train_val_datasets(video_dir, clip_frames, frame_height, frame_width, val_split=0.1):
