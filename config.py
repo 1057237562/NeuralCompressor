@@ -13,8 +13,8 @@ class ModelConfig:
     # Input/output
     input_channels: int = 3  # RGB
     clip_frames: int = 16  # frames per clip (T)
-    frame_height: int = 720  # H
-    frame_width: int = 1280  # W
+    frame_height: int = 480  # H
+    frame_width: int = 640  # W
 
     # Architecture stages — single source of truth for encoder/decoder
     # Each tuple: (out_channels, temporal_stride, spatial_stride).
@@ -45,7 +45,7 @@ class TrainConfig:
 
     batch_size: int = 2  # reduced for 720p (was 4 for 128p)
     gradient_accumulation_steps: int = 4  # effective batch = 8
-    epochs: int = 100
+    epochs: int = 2
     learning_rate: float = 1e-3
     weight_decay: float = 1e-5
     lr_patience: int = 10
